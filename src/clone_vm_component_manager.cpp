@@ -37,6 +37,7 @@
 #include <thread>
 #include <utility>
 
+#include "rclcpp/executors/single_threaded_executor.hpp"
 #include "rmw/rmw.h"
 
 namespace play_launch_container

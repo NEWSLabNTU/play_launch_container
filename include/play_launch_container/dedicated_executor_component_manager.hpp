@@ -28,8 +28,7 @@ namespace play_launch_container
 class DedicatedExecutorComponentManager : public ObservableComponentManager
 {
 public:
-  DedicatedExecutorComponentManager(
-    std::weak_ptr<rclcpp::Executor> executor, bool multi_threaded);
+  DedicatedExecutorComponentManager(std::weak_ptr<rclcpp::Executor> executor, bool multi_threaded);
 
   ~DedicatedExecutorComponentManager() override;
 

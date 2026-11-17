@@ -41,7 +41,7 @@ void DedicatedExecutorComponentManager::add_node_to_executor(uint64_t node_id)
   }
   exec->add_node(node_wrappers_[node_id].get_node_base_interface());
   dedicated.executor = exec;
-  dedicated.thread = std::thread([exec]() {exec->spin();});
+  dedicated.thread = std::thread([exec]() { exec->spin(); });
   executors_[node_id] = std::move(dedicated);
 }
 

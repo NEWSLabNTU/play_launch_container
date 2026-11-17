@@ -18,9 +18,9 @@
 #include <vector>
 
 #include "play_launch_container/clone_isolated_component_manager.hpp"
-#include "play_launch_container/dedicated_executor_component_manager.hpp"
 #include "play_launch_container/clone_vm_component_manager.hpp"
 #include "play_launch_container/control_channel.hpp"
+#include "play_launch_container/dedicated_executor_component_manager.hpp"
 #include "play_launch_container/observable_component_manager.hpp"
 #include "rclcpp/rclcpp.hpp"
 
@@ -64,7 +64,10 @@ int main(int argc, char * argv[])
 
   // Mutually exclusive: both claim add_node_to_executor, and a container that
   // silently picked one would be indistinguishable from the other in the logs.
-  if (int(use_isolated) + int(use_clone_vm) + int(use_dedicated) > 1) {
+  if (
+    static_cast<int>(use_isolated) + static_cast<int>(use_clone_vm) +
+      static_cast<int>(use_dedicated) >
+    1) {
     std::fprintf(
       stderr,
       "component_container: --isolated, --clone-vm and --dedicated-executors are exclusive\n");

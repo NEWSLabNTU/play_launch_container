@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "play_launch_container/clone_isolated_component_manager.hpp"
+#include "play_launch_container/dedicated_executor_component_manager.hpp"
 #include "play_launch_container/clone_vm_component_manager.hpp"
 #include "play_launch_container/control_channel.hpp"
 #include "play_launch_container/observable_component_manager.hpp"
@@ -32,6 +33,10 @@ int main(int argc, char * argv[])
   ///   component_container --use_multi_threaded_executor # multi-threaded
   ///   component_container --isolated                   # fork+exec per-node
   ///   component_container --isolated --use_multi_threaded_executor
+  ///   component_container --dedicated-executors        # an executor and a
+  ///                                                    # thread per component,
+  ///                                                    # as stock
+  ///                                                    # component_container_isolated
   ///   component_container --clone-vm                   # EXPERIMENTAL, hidden:
   ///                                                    # clone(CLONE_VM) per-node
   // Phase 64: scan argv and answer play_launch BEFORE rclcpp::init.
@@ -43,6 +48,7 @@ int main(int argc, char * argv[])
   bool use_multi_threaded = false;
   bool use_isolated = false;
   bool use_clone_vm = false;
+  bool use_dedicated = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
     if (arg == "--use_multi_threaded_executor") {
@@ -51,13 +57,17 @@ int main(int argc, char * argv[])
       use_isolated = true;
     } else if (arg == "--clone-vm") {
       use_clone_vm = true;
+    } else if (arg == "--dedicated-executors") {
+      use_dedicated = true;
     }
   }
 
   // Mutually exclusive: both claim add_node_to_executor, and a container that
   // silently picked one would be indistinguishable from the other in the logs.
-  if (use_isolated && use_clone_vm) {
-    std::fprintf(stderr, "component_container: --isolated and --clone-vm are exclusive\n");
+  if (int(use_isolated) + int(use_clone_vm) + int(use_dedicated) > 1) {
+    std::fprintf(
+      stderr,
+      "component_container: --isolated, --clone-vm and --dedicated-executors are exclusive\n");
     return 2;
   }
 
@@ -106,6 +116,12 @@ int main(int argc, char * argv[])
     // use_multi_threaded: the container's executor choice governs the manager's
     // own services, not the children.
     node = std::make_shared<play_launch_container::CloneVmComponentManager>(exec);
+  } else if (use_dedicated) {
+    // play_launch #0082: stock component_container_isolated's executor model.
+    // use_multi_threaded makes each COMPONENT's executor multi-threaded, as
+    // stock does; the manager's own services stay on `exec`.
+    node = std::make_shared<play_launch_container::DedicatedExecutorComponentManager>(
+      exec, use_multi_threaded);
   } else {
     node = std::make_shared<play_launch_container::ObservableComponentManager>(exec);
   }

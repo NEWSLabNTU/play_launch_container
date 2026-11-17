@@ -14,6 +14,7 @@ find_package(rmw REQUIRED)
 # Shared library (all three component manager classes)
 add_library(observable_component_manager SHARED
   src/observable_component_manager.cpp
+  src/dedicated_executor_component_manager.cpp
   src/clone_isolated_component_manager.cpp
   src/clone_vm_component_manager.cpp
   src/control_channel.cpp

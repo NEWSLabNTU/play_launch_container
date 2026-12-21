@@ -22,6 +22,7 @@
 #include "play_launch_container/control_channel.hpp"
 #include "play_launch_container/dedicated_executor_component_manager.hpp"
 #include "play_launch_container/observable_component_manager.hpp"
+#include "play_launch_container/ranked_executor.hpp"
 #include "rclcpp/rclcpp.hpp"
 
 int main(int argc, char * argv[])
@@ -106,7 +107,14 @@ int main(int argc, char * argv[])
   if (use_multi_threaded) {
     exec = std::make_shared<rclcpp::executors::MultiThreadedExecutor>();
   } else {
-    exec = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+    // The composables run on this executor only here; the other managers give
+    // each one its own, which asks for its node's ranks.
+    if (!use_isolated && !use_clone_vm && !use_dedicated) {
+      exec = play_launch_container::make_ranked_executor();
+    }
+    if (!exec) {
+      exec = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+    }
   }
 
   // Create manager (CloneIsolated inherits from Observable)

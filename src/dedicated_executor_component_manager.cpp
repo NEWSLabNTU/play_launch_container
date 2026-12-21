@@ -6,6 +6,7 @@
 #include <chrono>
 #include <utility>
 
+#include "play_launch_container/ranked_executor.hpp"
 #include "rclcpp/executors/multi_threaded_executor.hpp"
 #include "rclcpp/executors/single_threaded_executor.hpp"
 
@@ -33,13 +34,17 @@ DedicatedExecutorComponentManager::~DedicatedExecutorComponentManager()
 void DedicatedExecutorComponentManager::add_node_to_executor(uint64_t node_id)
 {
   DedicatedExecutor dedicated;
+  const auto node = node_wrappers_[node_id].get_node_base_interface();
   std::shared_ptr<rclcpp::Executor> exec;
   if (multi_threaded_) {
     exec = std::make_shared<rclcpp::executors::MultiThreadedExecutor>();
   } else {
-    exec = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+    exec = make_ranked_executor(node->get_fully_qualified_name());
+    if (!exec) {
+      exec = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+    }
   }
-  exec->add_node(node_wrappers_[node_id].get_node_base_interface());
+  exec->add_node(node);
   dedicated.executor = exec;
   dedicated.thread = std::thread([exec]() { exec->spin(); });
   executors_[node_id] = std::move(dedicated);

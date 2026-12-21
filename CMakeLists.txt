@@ -18,7 +18,8 @@ add_library(observable_component_manager SHARED
   src/clone_isolated_component_manager.cpp
   src/clone_vm_component_manager.cpp
   src/control_channel.cpp
-  src/control_json.cpp)
+  src/control_json.cpp
+  src/ranked_executor.cpp)
 target_include_directories(observable_component_manager PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:include/${PROJECT_NAME}>")
@@ -47,15 +48,20 @@ if(BUILD_TESTING)
     if(TARGET test_control_json)
       target_link_libraries(test_control_json observable_component_manager)
     endif()
+    ament_add_gtest(test_ranked_executor test/test_ranked_executor.cpp)
+    if(TARGET test_ranked_executor)
+      target_link_libraries(test_ranked_executor observable_component_manager)
+    endif()
   endif()
 endif()
 
-# SlowLoader test component (shared library for composition)
-add_library(slow_loader SHARED src/slow_loader.cpp)
+# Test components (shared library for composition)
+add_library(slow_loader SHARED src/slow_loader.cpp src/rank_probe.cpp)
 target_link_libraries(slow_loader rclcpp::rclcpp rclcpp_components::component)
 rclcpp_components_register_node(slow_loader
   PLUGIN "play_launch_container::SlowLoader"
   EXECUTABLE slow_loader_node)
+rclcpp_components_register_nodes(slow_loader "play_launch_container::RankProbe")
 
 # Container executable (single binary, configurable via CLI flags)
 add_executable(component_container src/component_container.cpp)
@@ -64,6 +70,7 @@ target_link_libraries(component_container observable_component_manager rclcpp::r
 # Standalone node binary (fork+exec'd by CloneIsolatedComponentManager)
 add_executable(component_node src/component_node.cpp)
 target_link_libraries(component_node
+  observable_component_manager
   rclcpp::rclcpp
   rclcpp_components::component
   rclcpp_components::component_manager

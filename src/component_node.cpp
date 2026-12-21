@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "class_loader/class_loader.hpp"
+#include "play_launch_container/ranked_executor.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_components/node_factory.hpp"
 
@@ -309,7 +310,10 @@ int main(int argc, char * argv[])
       exec = std::make_shared<rclcpp::executors::MultiThreadedExecutor>(
         rclcpp::ExecutorOptions(), threads);
     } else {
-      exec = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+      exec = play_launch_container::make_ranked_executor(full_name);
+      if (!exec) {
+        exec = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+      }
     }
     exec->add_node(node_base);
     exec->spin();

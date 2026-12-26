@@ -111,6 +111,10 @@ private:
     const std::shared_ptr<LoadNode::Request> & request,
     std::shared_ptr<LoadNode::Response> response);
 
+  /// Unload a composable loaded as a thread; its node is destroyed outside
+  /// `load_mutex_`.
+  void unload_thread(uint64_t node_id, std::shared_ptr<UnloadNode::Response> response);
+
   /// Whether `node_id` is a composable loaded as a thread.
   bool is_thread_node(uint64_t node_id);
 
@@ -162,6 +166,15 @@ private:
   std::string component_node_path_;  // resolved once in constructor
 
   // Thread safety for inherited protected members (node_wrappers_, loaders_, unique_id_)
+  //
+  // Lock order (play_launch #49): `load_mutex_` is never held together with
+  // another of this class's mutexes. Every block that takes it (id
+  // reservation, the thread path's load and unload, ListNodes, a control
+  // query) releases it before taking `children_mutex_` or `pending_mutex_`.
+  // The one nesting is `children_mutex_` then `pending_mutex_`, in
+  // `on_list_nodes`; nothing takes them in the other order. A node is never
+  // constructed or destroyed under `load_mutex_`: `rcl_node_fini` can take
+  // about a second while other participants leave.
   std::mutex load_mutex_;
 
   // Worker thread pool for async node construction

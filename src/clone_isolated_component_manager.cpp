@@ -1316,6 +1316,50 @@ bool CloneIsolatedComponentManager::wants_process(const LoadNode::Request & requ
   return default_process_;
 }
 
+// The observable manager's unload, with the node taken out of
+// `node_wrappers_` under `load_mutex_` and destroyed after it is released:
+// destroying a node finalizes its rcl node, which can take about a second
+// while other participants leave, and the lock guards every other load,
+// ListNodes and query meanwhile.
+
+void CloneIsolatedComponentManager::unload_thread(
+  uint64_t node_id, std::shared_ptr<UnloadNode::Response> response)
+{
+  rclcpp_components::NodeInstanceWrapper wrapper;
+  std::string full_name;
+  {
+    std::lock_guard<std::mutex> lock(load_mutex_);
+    auto it = node_wrappers_.find(node_id);
+    if (it == node_wrappers_.end()) {
+      response->success = false;
+      response->error_message = "No node found with unique_id: " + std::to_string(node_id);
+      RCLCPP_WARN(get_logger(), "%s", response->error_message.c_str());
+      return;
+    }
+    full_name = it->second.get_node_base_interface()->get_fully_qualified_name();
+    remove_node_from_executor(node_id);
+    wrapper = std::move(it->second);
+    node_wrappers_.erase(it);
+  }
+  wrapper = rclcpp_components::NodeInstanceWrapper();
+  response->success = true;
+  RCLCPP_INFO(
+    get_logger(), "Unloaded '%s' (id %lu), a thread of this container", full_name.c_str(),
+    static_cast<uint64_t>(node_id));
+
+  if (rclcpp::ok()) {
+    auto event = play_launch_msgs::msg::ComponentEvent();
+    event.stamp = now();
+    event.event_type = play_launch_msgs::msg::ComponentEvent::UNLOADED;
+    event.unique_id = node_id;
+    event.full_node_name = full_name;
+    event_pub_->publish(event);
+  }
+  if (control_) {
+    control_->send_unloaded(node_id, full_name);
+  }
+}
+
 bool CloneIsolatedComponentManager::is_thread_node(uint64_t node_id)
 {
   std::lock_guard<std::mutex> lock(load_mutex_);
@@ -1574,7 +1618,7 @@ void CloneIsolatedComponentManager::handle_control_cancel(
 // ── on_unload_node override ─────────────────────────────────────────────
 
 void CloneIsolatedComponentManager::on_unload_node(
-  const std::shared_ptr<rmw_request_id_t> request_header,
+  const std::shared_ptr<rmw_request_id_t> /*request_header*/,
   const std::shared_ptr<UnloadNode::Request> request,
   std::shared_ptr<UnloadNode::Response> response)
 {
@@ -1582,8 +1626,7 @@ void CloneIsolatedComponentManager::on_unload_node(
   // observable manager unloads it (`remove_node_from_executor` below tells
   // it apart).
   if (is_thread_node(request->unique_id)) {
-    std::lock_guard<std::mutex> lock(load_mutex_);
-    ObservableComponentManager::on_unload_node(request_header, request, response);
+    unload_thread(request->unique_id, response);
     return;
   }
 

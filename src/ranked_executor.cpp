@@ -3,13 +3,19 @@
 
 #include "play_launch_container/ranked_executor.hpp"
 
+#include <pthread.h>
 #include <sched.h>
+#include <sys/timerfd.h>
+#include <time.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include "rcl/error_handling.h"
@@ -30,6 +36,9 @@ rclcpp::Logger logger() { return rclcpp::get_logger("ranked_executor"); }
 const rclcpp::GuardCondition & plain(const rclcpp::GuardCondition & g) { return g; }
 const rclcpp::GuardCondition & plain(const rclcpp::GuardCondition::SharedPtr & g) { return *g; }
 
+rclcpp::GuardCondition & guard_of(rclcpp::GuardCondition & g) { return g; }
+rclcpp::GuardCondition & guard_of(const rclcpp::GuardCondition::SharedPtr & g) { return *g; }
+
 const rcl_guard_condition_t * changes_of(NodeBase & node)
 {
 #if RCLCPP_VERSION_GTE(28, 0, 0)
@@ -49,6 +58,23 @@ void let_equals_run()
   if (policy == SCHED_FIFO || policy == SCHED_RR) {
     sched_yield();
   }
+}
+
+int64_t monotonic_ns()
+{
+  timespec t{};
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+// Whether the timer follows a clock that someone else moves (`use_sim_time`).
+bool on_simulated_time(const rcl_timer_t * timer)
+{
+  rcl_clock_t * clock = nullptr;
+  bool moved = false;
+  return rcl_timer_clock(const_cast<rcl_timer_t *>(timer), &clock) == RCL_RET_OK &&
+         clock->type == RCL_ROS_TIME &&
+         rcl_is_enabled_ros_time_override(clock, &moved) == RCL_RET_OK && moved;
 }
 
 void check(rcl_ret_t ret, const char * what)
@@ -141,6 +167,49 @@ std::vector<CallbackRanks::Named> CallbackRanks::of_node(const std::string & nod
   return out;
 }
 
+Alarm::Alarm(std::function<void()> ring)
+: ring_(std::move(ring)), fd_(timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC))
+{
+  if (fd_ < 0) {
+    throw std::system_error(errno, std::generic_category(), "ranked executor: timerfd_create");
+  }
+  thread_ = std::thread([this] { run(); });
+  // Named in play_launch's `threads.json`.
+  pthread_setname_np(thread_.native_handle(), "timer_alarm");
+}
+
+Alarm::~Alarm()
+{
+  done_ = true;
+  set(1);
+  thread_.join();
+  close(fd_);
+}
+
+void Alarm::set(int64_t at)
+{
+  itimerspec time{};
+  time.it_value.tv_sec = at / 1000000000LL;
+  time.it_value.tv_nsec = at % 1000000000LL;
+  timerfd_settime(fd_, TFD_TIMER_ABSTIME, &time, nullptr);
+}
+
+void Alarm::run()
+{
+  while (!done_) {
+    uint64_t rings = 0;
+    if (read(fd_, &rings, sizeof(rings)) < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return;
+    }
+    if (!done_) {
+      ring_();
+    }
+  }
+}
+
 RankedExecutor::RankedExecutor(
   std::shared_ptr<const CallbackRanks> ranks, const rclcpp::ExecutorOptions & options)
 : rclcpp::Executor(options), ranks_(std::move(ranks))
@@ -149,6 +218,37 @@ RankedExecutor::RankedExecutor(
     rcl_wait_set_init(
       &wait_, 0, 2, 0, 0, 0, 0, context_->get_rcl_context().get(), rcl_get_default_allocator()),
     "create the wait set");
+  alarm_ = std::make_unique<Alarm>([this] {
+    try {
+      guard_of(interrupt_guard_condition_).trigger();
+    } catch (const std::exception &) {
+      // The context has been shut down, which ends the wait as well.
+      rcl_reset_error();
+    }
+  });
+}
+
+void RankedExecutor::set_alarm(const std::vector<Held> & held)
+{
+  // Read before the time that is left, so a preemption here only makes it ring
+  // early. The next round then sets it again.
+  const int64_t now = monotonic_ns();
+  int64_t next = 0;
+  for (const auto & h : held) {
+    const auto timer = h.timer ? h.timer->get_timer_handle() : nullptr;
+    int64_t left = 0;
+    if (!timer || on_simulated_time(timer.get())) {
+      continue;
+    }
+    if (rcl_timer_get_time_until_next_call(timer.get(), &left) != RCL_RET_OK) {
+      rcl_reset_error();  // cancelled
+      continue;
+    }
+    // A timer is ready from its time on.
+    const int64_t at = now + std::max<int64_t>(left, 0) + 1;
+    next = next == 0 ? at : std::min(next, at);
+  }
+  alarm_->set(next);
 }
 
 RankedExecutor::~RankedExecutor()
@@ -436,6 +536,7 @@ void RankedExecutor::spin()
     }
 
     let_equals_run();
+    set_alarm(held);
     const rcl_ret_t ret = rcl_wait(&wait_, pending || changed ? 0 : -1);
     if (ret == RCL_RET_TIMEOUT) {
       rcl_reset_error();

@@ -12,9 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <chrono>
+#include <cinttypes>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "play_launch_container/clone_isolated_component_manager.hpp"
@@ -24,6 +29,51 @@
 #include "play_launch_container/observable_component_manager.hpp"
 #include "play_launch_container/ranked_executor.hpp"
 #include "rclcpp/rclcpp.hpp"
+
+namespace play_launch_container
+{
+
+/// TEST-ONLY fault injection, off unless `PLAY_LAUNCH_DELAY_LOAD_SERVICE_MS`
+/// is a positive number of milliseconds (play_launch #341). It delays the
+/// creation of the component manager, and so of its `~/_container/load_node`
+/// service, while the control channel's hello has already gone out.
+///
+/// It exists because play_launch waits for our live container's LoadNode
+/// service on LIVENESS, not on `service_call_timeout` (#310), and the case
+/// that rule is for, a container whose service DDS discovery has not found
+/// yet, cannot be produced on demand by any legitimate input.
+///
+/// The wait is taken in slices and ends early when rclcpp shuts down (a
+/// SIGINT or SIGTERM), so a container stopped while it waits exits as any
+/// other would. Returns false when it ended that way.
+///
+/// Nothing in a normal run reads this; the supervisor never sets it.
+bool delay_load_service_for_test()
+{
+  const char * env = std::getenv("PLAY_LAUNCH_DELAY_LOAD_SERVICE_MS");
+  if (env == nullptr || *env == '\0') {
+    return true;
+  }
+  char * end = nullptr;
+  const int64_t ms = std::strtoll(env, &end, 10);
+  if (end == env || *end != '\0' || ms <= 0) {
+    std::fprintf(
+      stderr, "component_container: ignoring PLAY_LAUNCH_DELAY_LOAD_SERVICE_MS='%s'\n", env);
+    return true;
+  }
+  std::fprintf(
+    stderr, "component_container: TEST-ONLY: LoadNode service delayed by %" PRId64 " ms\n", ms);
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  while (std::chrono::steady_clock::now() < until) {
+    if (!rclcpp::ok()) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  return rclcpp::ok();
+}
+
+}  // namespace play_launch_container
 
 int main(int argc, char * argv[])
 {
@@ -100,6 +150,12 @@ int main(int argc, char * argv[])
     if (!reason.empty()) {
       std::fprintf(stderr, "component_container: --clone-vm warning: %s\n", reason.c_str());
     }
+  }
+
+  // TEST-ONLY: hold back the manager, and with it the LoadNode service.
+  if (!play_launch_container::delay_load_service_for_test()) {
+    rclcpp::shutdown();
+    return 0;
   }
 
   // Create executor

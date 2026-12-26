@@ -247,7 +247,11 @@ void ControlChannel::send_hello(bool loads_over_socket)
   w.field("t", "hello")
     .field("protocol", static_cast<uint64_t>(kProtocolVersion))
     .field("pid", static_cast<int64_t>(::getpid()))
-    .field("loads_over_socket", loads_over_socket);
+    .field("loads_over_socket", loads_over_socket)
+    // play_launch #49: this container reads a load's `play_launch.boundary`
+    // and `play_launch.cgroup`. An older one ignores both, so the supervisor
+    // can tell a container that will fork every composable regardless.
+    .field("boundaries", true);
   send_raw(w.str());
 }
 

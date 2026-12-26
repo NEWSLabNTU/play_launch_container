@@ -685,6 +685,9 @@ CloneIsolatedComponentManager::ChildInfo CloneIsolatedComponentManager::spawn_ch
   // composables share a process and upstream `ComponentManager` reads it
   // straight from the LoadNode request without our involvement.
   std::string log_dir;
+  // play_launch #49: the cgroup leaf this composable starts in, made by the
+  // supervisor under the container's own group. Empty: the container's.
+  std::string cgroup_leaf;
   for (const auto & extra : request->extra_arguments) {
     if (
       extra.name == "forward_global_arguments" &&
@@ -714,6 +717,10 @@ CloneIsolatedComponentManager::ChildInfo CloneIsolatedComponentManager::spawn_ch
       extra.name == "log_dir" &&
       extra.value.type == rcl_interfaces::msg::ParameterType::PARAMETER_STRING) {
       log_dir = extra.value.string_value;
+    } else if (
+      extra.name == "play_launch.cgroup" &&
+      extra.value.type == rcl_interfaces::msg::ParameterType::PARAMETER_STRING) {
+      cgroup_leaf = extra.value.string_value;
     } else if (
       extra.name == "executor_threads" &&
       extra.value.type == rcl_interfaces::msg::ParameterType::PARAMETER_INTEGER &&
@@ -793,6 +800,12 @@ CloneIsolatedComponentManager::ChildInfo CloneIsolatedComponentManager::spawn_ch
   }
   c_argv.push_back(nullptr);
 
+  // Rendered before the fork: the child of a multi-threaded process may only
+  // make async-signal-safe calls, so it gets a path and a message ready made.
+  const std::string cgroup_procs = cgroup_leaf.empty() ? "" : cgroup_leaf + "/cgroup.procs";
+  const std::string cgroup_err =
+    "ERR cannot join cgroup " + cgroup_leaf + " (write of 0 to cgroup.procs failed)\n";
+
   pid_t parent_pid = getpid();
   pid_t child_pid = fork();
   if (child_pid < 0) {
@@ -824,6 +837,28 @@ CloneIsolatedComponentManager::ChildInfo CloneIsolatedComponentManager::spawn_ch
     // play_launch instead of init.
     if (getppid() != parent_pid) {
       _exit(1);
+    }
+
+    // play_launch #49: start in the composable's own cgroup leaf, so its
+    // memory is charged, limited and OOM-killed apart from the container
+    // and its siblings. "0" names the writer. The leaf and this process's
+    // current group (the container's `main/`) share the container's group
+    // as their common ancestor, inside the delegated subtree, so the move
+    // is allowed; and it happens before exec, so the composable never runs
+    // outside it. A load that names a leaf it cannot join is refused rather
+    // than run unconfined.
+    if (!cgroup_procs.empty()) {
+      const int fd = open(cgroup_procs.c_str(), O_WRONLY | O_CLOEXEC);
+      const bool joined = fd >= 0 && write(fd, "0", 1) == 1;
+      if (fd >= 0) {
+        close(fd);
+      }
+      if (!joined) {
+        if (write(pipefd[1], cgroup_err.data(), cgroup_err.size()) < 0) {
+          // best effort, as for execvp below
+        }
+        _exit(126);
+      }
     }
 
     // Redirect stdout/stderr to per-node log files if log_dir is set

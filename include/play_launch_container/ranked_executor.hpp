@@ -92,12 +92,18 @@ public:
   /// before. 0: not at all.
   void set(int64_t at);
 
+  /// How often it rang, and the most CPU time one ring took, in ns.
+  int64_t rings() const { return rings_; }
+  int64_t longest_ns() const { return longest_ns_; }
+
 private:
   void run();
 
   std::function<void()> ring_;
   int fd_ = -1;
   std::atomic<bool> done_{false};
+  std::atomic<int64_t> rings_{0};
+  std::atomic<int64_t> longest_ns_{0};
   std::thread thread_;
 };
 

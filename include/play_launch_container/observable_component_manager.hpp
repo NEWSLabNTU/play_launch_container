@@ -94,6 +94,12 @@ protected:
     std::shared_ptr<UnloadNode::Response> response) override;
 
 protected:
+  /// Publish a load's outcome as a `ComponentEvent` and mirror it onto the
+  /// control channel. Shared with a manager that constructs a composable on
+  /// the executor by itself (`CloneIsolatedComponentManager`'s thread
+  /// boundary, play_launch #49).
+  void report_load(const LoadNode::Request & request, const LoadNode::Response & response);
+
   rclcpp::Publisher<play_launch_msgs::msg::ComponentEvent>::SharedPtr event_pub_;
   /// Phase 64: null unless play_launch handed this process a control fd.
   std::shared_ptr<ControlChannel> control_;

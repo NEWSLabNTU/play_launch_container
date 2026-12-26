@@ -285,9 +285,10 @@ static uint64_t proc_cpu_ms(pid_t pid)
 // ── Constructor / Destructor ────────────────────────────────────────────
 
 CloneIsolatedComponentManager::CloneIsolatedComponentManager(
-  std::weak_ptr<rclcpp::Executor> executor, bool use_multi_threaded, std::string node_name,
-  const rclcpp::NodeOptions & node_options)
+  std::weak_ptr<rclcpp::Executor> executor, bool use_multi_threaded, bool default_process,
+  std::string node_name, const rclcpp::NodeOptions & node_options)
 : ObservableComponentManager(executor, std::move(node_name), node_options),
+  default_process_(default_process),
   use_multi_threaded_(use_multi_threaded),
   component_node_path_(resolve_component_node_path())
 {
@@ -1252,6 +1253,13 @@ void CloneIsolatedComponentManager::on_load_node(
   const std::shared_ptr<rmw_request_id_t> /*request_header*/,
   const std::shared_ptr<LoadNode::Request> request, std::shared_ptr<LoadNode::Response> response)
 {
+  // play_launch #49: a thread-boundary composable is constructed here, on
+  // the executor, as the observable manager does.
+  if (!wants_process(*request)) {
+    load_as_thread(request, response);
+    return;
+  }
+
   // ── Phase 1: synchronous validation + pre-assign unique_id ──
 
   if (!plugin_available(request->package_name, request->plugin_name)) {
@@ -1289,6 +1297,106 @@ void CloneIsolatedComponentManager::on_load_node(
   submit_spawn(node_id, request);
 }
 
+// ── play_launch #49: a composable's boundary, thread or process ──────────
+
+bool CloneIsolatedComponentManager::wants_process(const LoadNode::Request & request) const
+{
+  for (const auto & extra : request.extra_arguments) {
+    if (
+      extra.name == "play_launch.boundary" &&
+      extra.value.type == rcl_interfaces::msg::ParameterType::PARAMETER_STRING) {
+      if (extra.value.string_value == "thread") {
+        return false;
+      }
+      if (extra.value.string_value == "process") {
+        return true;
+      }
+    }
+  }
+  return default_process_;
+}
+
+bool CloneIsolatedComponentManager::is_thread_node(uint64_t node_id)
+{
+  std::lock_guard<std::mutex> lock(load_mutex_);
+  return node_wrappers_.count(node_id) > 0;
+}
+
+// The observable manager's load (`ComponentManager::on_load_node`), with the
+// id taken and the node recorded under `load_mutex_`: the fork+exec path
+// takes ids from the same `unique_id_` on other threads (the control
+// channel's reader), so the base class's unlocked `unique_id_++` would race
+// it. The constructor runs outside the lock, so a slow one does not hold up
+// the fork+exec path's acceptance of other loads.
+
+void CloneIsolatedComponentManager::load_as_thread(
+  const std::shared_ptr<LoadNode::Request> & request, std::shared_ptr<LoadNode::Response> response)
+{
+  try {
+    bool found = false;
+    for (const auto & resource : get_component_resources(request->package_name)) {
+      if (resource.first != request->plugin_name) {
+        continue;
+      }
+      auto factory = create_component_factory(resource);
+      if (factory == nullptr) {
+        continue;
+      }
+      found = true;
+      auto options = create_node_options(request);
+      uint64_t node_id = 0;
+      {
+        std::lock_guard<std::mutex> lock(load_mutex_);
+        node_id = unique_id_++;
+      }
+      if (0 == node_id) {
+        throw std::overflow_error("exhausted the unique ids for components in this process");
+      }
+      rclcpp_components::NodeInstanceWrapper wrapper;
+      try {
+        wrapper = factory->create_node_instance(options);
+      } catch (const std::exception & ex) {
+        throw rclcpp_components::ComponentManagerException(
+          "Component constructor threw an exception: " + std::string(ex.what()));
+      } catch (...) {
+        throw rclcpp_components::ComponentManagerException(
+          "Component constructor threw an exception");
+      }
+      {
+        std::lock_guard<std::mutex> lock(load_mutex_);
+        node_wrappers_[node_id] = std::move(wrapper);
+        add_node_to_executor(node_id);
+        response->full_node_name =
+          node_wrappers_[node_id].get_node_base_interface()->get_fully_qualified_name();
+      }
+      response->unique_id = node_id;
+      response->success = true;
+      RCLCPP_INFO(
+        get_logger(), "Loaded '%s' as a thread of this container (id %lu)",
+        response->full_node_name.c_str(), static_cast<uint64_t>(node_id));
+      break;
+    }
+    if (!found) {
+      RCLCPP_ERROR(
+        get_logger(),
+        "Failed to find class with the requested plugin name '%s' in the loaded "
+        "library",
+        request->plugin_name.c_str());
+      response->error_message = "Failed to find class with the requested plugin name.";
+      response->success = false;
+    }
+  } catch (const rclcpp_components::ComponentManagerException & ex) {
+    RCLCPP_ERROR(get_logger(), "%s", ex.what());
+    response->error_message = ex.what();
+    response->success = false;
+  } catch (const std::exception & ex) {
+    RCLCPP_ERROR(get_logger(), "%s", ex.what());
+    response->error_message = ex.what();
+    response->success = false;
+  }
+  report_load(*request, *response);
+}
+
 // ── Phase 64: the same load, asked for over the private control channel ──
 //
 // Identical work, different answer path: `Accepted` carries the pre-assigned
@@ -1300,6 +1408,22 @@ void CloneIsolatedComponentManager::on_load_node(
 void CloneIsolatedComponentManager::handle_control_load(
   uint64_t seq, std::shared_ptr<LoadNode::Request> request)
 {
+  // A thread-boundary composable is constructed on the executor, and this
+  // runs on the channel's reader thread: constructing it here would race
+  // the manager's own bookkeeping (play_launch phase 64). The supervisor
+  // sends those as LoadNode requests; one that arrives here is refused by
+  // name rather than run on the wrong thread.
+  if (!wants_process(*request)) {
+    RCLCPP_WARN(
+      get_logger(),
+      "Refusing socket load of '%s': a thread-boundary load is answered on the "
+      "executor, as a LoadNode request",
+      request->plugin_name.c_str());
+    if (control_) {
+      control_->send_rejected(seq, "a thread-boundary load must be sent as a LoadNode request");
+    }
+    return;
+  }
   if (!plugin_available(request->package_name, request->plugin_name)) {
     const std::string error =
       "Failed to find class with the requested plugin name '" + request->plugin_name + "'";
@@ -1386,6 +1510,19 @@ void CloneIsolatedComponentManager::handle_control_query(
     }
   }
 
+  {
+    // A composable loaded as a thread (play_launch #49): loaded, in this
+    // process.
+    std::lock_guard<std::mutex> lock(load_mutex_);
+    auto wrapper = node_wrappers_.find(id);
+    if (id != 0 && wrapper != node_wrappers_.end()) {
+      control_->send_status(
+        seq, id, LoadPhase::Loaded, 0, 0, 0, "", false,
+        wrapper->second.get_node_base_interface()->get_fully_qualified_name());
+      return;
+    }
+  }
+
   control_->send_status(seq, id, LoadPhase::Unknown, 0, 0, 0, "", false, "");
 }
 
@@ -1437,10 +1574,19 @@ void CloneIsolatedComponentManager::handle_control_cancel(
 // ── on_unload_node override ─────────────────────────────────────────────
 
 void CloneIsolatedComponentManager::on_unload_node(
-  const std::shared_ptr<rmw_request_id_t> /*request_header*/,
+  const std::shared_ptr<rmw_request_id_t> request_header,
   const std::shared_ptr<UnloadNode::Request> request,
   std::shared_ptr<UnloadNode::Response> response)
 {
+  // play_launch #49: a composable loaded as a thread is unloaded as the
+  // observable manager unloads it (`remove_node_from_executor` below tells
+  // it apart).
+  if (is_thread_node(request->unique_id)) {
+    std::lock_guard<std::mutex> lock(load_mutex_);
+    ObservableComponentManager::on_unload_node(request_header, request, response);
+    return;
+  }
+
   // Reject unload if node is still being constructed
   {
     std::lock_guard<std::mutex> lock(pending_mutex_);
@@ -1502,6 +1648,16 @@ void CloneIsolatedComponentManager::on_list_nodes(
   const std::shared_ptr<ListNodes::Request> /*request*/,
   std::shared_ptr<ListNodes::Response> response)
 {
+  {
+    // Composables loaded as threads (play_launch #49).
+    std::lock_guard<std::mutex> lock(load_mutex_);
+    for (auto & [id, wrapper] : node_wrappers_) {
+      response->unique_ids.push_back(id);
+      response->full_node_names.push_back(
+        wrapper.get_node_base_interface()->get_fully_qualified_name());
+    }
+  }
+
   std::lock_guard<std::mutex> lock1(children_mutex_);
   std::lock_guard<std::mutex> lock2(pending_mutex_);
 
@@ -1520,9 +1676,14 @@ void CloneIsolatedComponentManager::on_list_nodes(
 // Not used in fork+exec mode (children manage their own executors).
 // Kept as a no-op to satisfy the override requirement.
 
-void CloneIsolatedComponentManager::add_node_to_executor(uint64_t /*node_id*/)
+void CloneIsolatedComponentManager::add_node_to_executor(uint64_t node_id)
 {
-  // No-op: fork+exec children manage their own executor.
+  // A fork+exec child manages its own executor; a composable loaded as a
+  // thread (play_launch #49) joins the container's. Callers hold
+  // `load_mutex_`.
+  if (node_wrappers_.count(node_id) > 0) {
+    ComponentManager::add_node_to_executor(node_id);
+  }
 }
 
 // ── remove_node_from_executor ───────────────────────────────────────────
@@ -1530,9 +1691,14 @@ void CloneIsolatedComponentManager::add_node_to_executor(uint64_t /*node_id*/)
 // Not used in fork+exec mode (children are killed directly).
 // Kept as a no-op to satisfy the override requirement.
 
-void CloneIsolatedComponentManager::remove_node_from_executor(uint64_t /*node_id*/)
+void CloneIsolatedComponentManager::remove_node_from_executor(uint64_t node_id)
 {
-  // No-op: fork+exec children are killed directly in on_unload_node.
+  // A fork+exec child is killed directly in on_unload_node; a composable
+  // loaded as a thread (play_launch #49) leaves the container's executor.
+  // Callers hold `load_mutex_`.
+  if (node_wrappers_.count(node_id) > 0) {
+    ComponentManager::remove_node_from_executor(node_id);
+  }
 }
 
 // ── monitor_loop — epoll on pidfds ──────────────────────────────────────

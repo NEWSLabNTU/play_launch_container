@@ -244,6 +244,8 @@ TEST_F(Ranked, an_alarm_rings_once_at_the_last_time_set)
   std::this_thread::sleep_for(100ms);
   EXPECT_EQ(rings, 0);
   EXPECT_TRUE(eventually([&] { return rings == 1; }));
+  EXPECT_EQ(alarm.rings(), 1);
+  EXPECT_GT(alarm.longest_ns(), 0);
   alarm.set(in(20ms));
   alarm.set(0);
   std::this_thread::sleep_for(60ms);

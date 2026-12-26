@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cinttypes>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -60,10 +61,10 @@ void let_equals_run()
   }
 }
 
-int64_t monotonic_ns()
+int64_t clock_ns(clockid_t clock)
 {
   timespec t{};
-  clock_gettime(CLOCK_MONOTONIC, &t);
+  clock_gettime(clock, &t);
   return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
@@ -75,6 +76,30 @@ bool on_simulated_time(const rcl_timer_t * timer)
   return rcl_timer_clock(const_cast<rcl_timer_t *>(timer), &clock) == RCL_RET_OK &&
          clock->type == RCL_ROS_TIME &&
          rcl_is_enabled_ros_time_override(clock, &moved) == RCL_RET_OK && moved;
+}
+
+// When a timer is ready next, in ns of the monotonic clock; 0 for one that is
+// cancelled. rcl tells how long that is from now, on every distribution and for
+// every clock. Read again when something came in between, since an alarm that is
+// early rings twice for one timer.
+int64_t next_of(const rcl_timer_t * timer)
+{
+  constexpr int64_t kNothingBetween = 2000;
+  int64_t at = 0;
+  for (int i = 0; i < 100; ++i) {
+    const int64_t before = clock_ns(CLOCK_MONOTONIC);
+    int64_t left = 0;
+    if (rcl_timer_get_time_until_next_call(timer, &left) != RCL_RET_OK) {
+      rcl_reset_error();
+      return 0;
+    }
+    const int64_t after = clock_ns(CLOCK_MONOTONIC);
+    at = after + std::max<int64_t>(left, 0) + 1;
+    if (after - before <= kNothingBetween) {
+      break;
+    }
+  }
+  return at;
 }
 
 void check(rcl_ret_t ret, const char * what)
@@ -196,6 +221,7 @@ void Alarm::set(int64_t at)
 
 void Alarm::run()
 {
+  int64_t before = clock_ns(CLOCK_THREAD_CPUTIME_ID);
   while (!done_) {
     uint64_t rings = 0;
     if (read(fd_, &rings, sizeof(rings)) < 0) {
@@ -206,6 +232,11 @@ void Alarm::run()
     }
     if (!done_) {
       ring_();
+      ++rings_;
+      // From its last sleep to the next, but for the going to sleep itself.
+      const int64_t cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+      longest_ns_ = std::max<int64_t>(longest_ns_, cpu - before);
+      before = cpu;
     }
   }
 }
@@ -230,29 +261,27 @@ RankedExecutor::RankedExecutor(
 
 void RankedExecutor::set_alarm(const std::vector<Held> & held)
 {
-  // Read before the time that is left, so a preemption here only makes it ring
-  // early. The next round then sets it again.
-  const int64_t now = monotonic_ns();
   int64_t next = 0;
   for (const auto & h : held) {
     const auto timer = h.timer ? h.timer->get_timer_handle() : nullptr;
-    int64_t left = 0;
     if (!timer || on_simulated_time(timer.get())) {
       continue;
     }
-    if (rcl_timer_get_time_until_next_call(timer.get(), &left) != RCL_RET_OK) {
-      rcl_reset_error();  // cancelled
-      continue;
+    if (const int64_t at = next_of(timer.get()); at != 0) {
+      next = next == 0 ? at : std::min(next, at);
     }
-    // A timer is ready from its time on.
-    const int64_t at = now + std::max<int64_t>(left, 0) + 1;
-    next = next == 0 ? at : std::min(next, at);
   }
   alarm_->set(next);
 }
 
 RankedExecutor::~RankedExecutor()
 {
+  if (alarm_ && alarm_->rings() > 0) {
+    // For `terms.timer_alarm` of play_launch's response-time analysis.
+    RCLCPP_INFO(
+      logger(), "the timer alarm rang %" PRId64 " times, for at most %.1f us of CPU time",
+      alarm_->rings(), alarm_->longest_ns() / 1000.0);
+  }
   if (rcl_wait_set_fini(&wait_) != RCL_RET_OK) {
     rcl_reset_error();
   }

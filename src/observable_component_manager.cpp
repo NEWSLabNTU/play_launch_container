@@ -110,7 +110,14 @@ void ObservableComponentManager::on_load_node(
 {
   // Parent does the actual loading (synchronous, response populated on return)
   ComponentManager::on_load_node(request_header, request, response);
+  report_load(*request, *response);
+}
 
+void ObservableComponentManager::report_load(
+  const LoadNode::Request & request_ref, const LoadNode::Response & response_ref)
+{
+  const auto * request = &request_ref;
+  const auto * response = &response_ref;
   // Publish event with the result
   auto event = play_launch_msgs::msg::ComponentEvent();
   event.stamp = now();

@@ -52,10 +52,14 @@ namespace play_launch_container
 class CloneIsolatedComponentManager : public ObservableComponentManager
 {
 public:
+  /// `default_process`: the boundary of a composable whose load does not
+  /// name one (`play_launch.boundary`, play_launch #49). True is what
+  /// `--isolated` always meant: every composable its own process.
   CloneIsolatedComponentManager(
     std::weak_ptr<rclcpp::Executor> executor =
       std::weak_ptr<rclcpp::executors::MultiThreadedExecutor>(),
-    bool use_multi_threaded = false, std::string node_name = "ComponentManager",
+    bool use_multi_threaded = false, bool default_process = true,
+    std::string node_name = "ComponentManager",
     const rclcpp::NodeOptions & node_options =
       rclcpp::NodeOptions().start_parameter_services(false).start_parameter_event_publisher(false));
 
@@ -95,6 +99,23 @@ protected:
   void remove_node_from_executor(uint64_t node_id) override;
 
 private:
+  /// Whether this load is fork+exec'd (`play_launch.boundary` in its extra
+  /// arguments, `process` or `thread`, else `default_process_`).
+  bool wants_process(const LoadNode::Request & request) const;
+
+  /// Construct `request`'s composable in this process, on the container's
+  /// executor, as `ObservableComponentManager` does: a thread-boundary load
+  /// (play_launch #49). Runs on the executor thread (LoadNode only); takes
+  /// its id from the same counter as the fork+exec path, under `load_mutex_`.
+  void load_as_thread(
+    const std::shared_ptr<LoadNode::Request> & request,
+    std::shared_ptr<LoadNode::Response> response);
+
+  /// Whether `node_id` is a composable loaded as a thread.
+  bool is_thread_node(uint64_t node_id);
+
+  bool default_process_;
+
   /// Whether `plugin` is registered by `package` (ament index lookup).
   bool plugin_available(const std::string & package, const std::string & plugin);
 

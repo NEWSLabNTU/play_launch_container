@@ -84,6 +84,12 @@ int main(int argc, char * argv[])
   ///   component_container --use_multi_threaded_executor # multi-threaded
   ///   component_container --isolated                   # fork+exec per-node
   ///   component_container --isolated --use_multi_threaded_executor
+  ///   component_container --isolated --isolation-default thread
+  ///                                                    # per composable: a
+  ///                                                    # load naming
+  ///                                                    # play_launch.boundary
+  ///                                                    # :=process is forked,
+  ///                                                    # the rest are threads
   ///   component_container --dedicated-executors        # an executor and a
   ///                                                    # thread per component,
   ///                                                    # as stock
@@ -100,6 +106,10 @@ int main(int argc, char * argv[])
   bool use_isolated = false;
   bool use_clone_vm = false;
   bool use_dedicated = false;
+  // play_launch #49: with --isolated, the boundary of a composable whose load
+  // names none (`play_launch.boundary`). `process` is what --isolated always
+  // meant.
+  bool default_process = true;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
     if (arg == "--use_multi_threaded_executor") {
@@ -110,6 +120,16 @@ int main(int argc, char * argv[])
       use_clone_vm = true;
     } else if (arg == "--dedicated-executors") {
       use_dedicated = true;
+    } else if (arg == "--isolation-default" && i + 1 < argc) {
+      const std::string value(argv[++i]);
+      if (value == "thread") {
+        default_process = false;
+      } else if (value != "process") {
+        std::fprintf(
+          stderr, "component_container: --isolation-default takes thread or process, not '%s'\n",
+          value.c_str());
+        return 2;
+      }
     }
   }
 
@@ -176,8 +196,14 @@ int main(int argc, char * argv[])
   // Create manager (CloneIsolated inherits from Observable)
   std::shared_ptr<play_launch_container::ObservableComponentManager> node;
   if (use_isolated) {
+    // A composable loaded as a thread (play_launch #49) runs on `exec`: a
+    // MultiThreadedExecutor when the launch file's container was
+    // component_container_mt (--use_multi_threaded_executor), else a
+    // SingleThreadedExecutor. The fork+exec path's workers, reader and
+    // child monitor are threads of their own, so a process sibling's
+    // construction never runs on it.
     node = std::make_shared<play_launch_container::CloneIsolatedComponentManager>(
-      exec, use_multi_threaded);
+      exec, use_multi_threaded, default_process);
   } else if (use_clone_vm) {
     // Every clone child spins its own SingleThreadedExecutor regardless of
     // use_multi_threaded: the container's executor choice governs the manager's
